@@ -137,4 +137,57 @@ class TaskBoardTest {
         assertTrue(d.note!!, d.note!!.contains("مقدرش أرجع"))
         assertTrue(board.cancel(2)!!.message(arabic = true).contains("مقدرش أرجع"))
     }
+
+    @Test fun midTaskSteeringAppliesOnlyToActiveSteerablePhoneAgentTasks() {
+        val phone = board.start(1, "ابعت رسالة لماما", TaskType.PHONE)
+        assertTrue(
+            Interrupt.shouldSteerPhoneTask(
+                interruptedWork = true,
+                foreground = phone,
+                isSteerableAgent = true,
+                isExplicitRoutine = false,
+                isMemoryIntent = false,
+                isSideInstant = false,
+            )
+        )
+        // Side instant commands (volume, time, memory) and explicit routines must NOT be swallowed as hints.
+        assertFalse(
+            Interrupt.shouldSteerPhoneTask(
+                interruptedWork = true, foreground = phone, isSteerableAgent = true,
+                isExplicitRoutine = false, isMemoryIntent = false, isSideInstant = true,
+            )
+        )
+        assertFalse(
+            Interrupt.shouldSteerPhoneTask(
+                interruptedWork = true, foreground = phone, isSteerableAgent = true,
+                isExplicitRoutine = true, isMemoryIntent = false, isSideInstant = false,
+            )
+        )
+        assertFalse(
+            Interrupt.shouldSteerPhoneTask(
+                interruptedWork = true, foreground = phone, isSteerableAgent = true,
+                isExplicitRoutine = false, isMemoryIntent = true, isSideInstant = false,
+            )
+        )
+        // If not woken mid-task or not a live PhoneAgent task, it is a normal task instead.
+        assertFalse(
+            Interrupt.shouldSteerPhoneTask(
+                interruptedWork = false, foreground = phone, isSteerableAgent = true,
+                isExplicitRoutine = false, isMemoryIntent = false, isSideInstant = false,
+            )
+        )
+        assertFalse(
+            Interrupt.shouldSteerPhoneTask(
+                interruptedWork = true, foreground = phone, isSteerableAgent = false,
+                isExplicitRoutine = false, isMemoryIntent = false, isSideInstant = false,
+            )
+        )
+        val chat = board.start(2, "احكي نكتة", TaskType.CHAT)
+        assertFalse(
+            Interrupt.shouldSteerPhoneTask(
+                interruptedWork = true, foreground = chat, isSteerableAgent = true,
+                isExplicitRoutine = false, isMemoryIntent = false, isSideInstant = false,
+            )
+        )
+    }
 }

@@ -51,6 +51,7 @@ import com.jarvis.assistant.tasks.TaskHistory
 import com.jarvis.assistant.tasks.TaskBoard
 import com.jarvis.assistant.tasks.TaskControl
 import com.jarvis.assistant.tasks.TaskType
+import com.jarvis.assistant.tasks.TrackedTask
 import com.jarvis.assistant.routines.Routine
 import com.jarvis.assistant.routines.RoutineRun
 import com.jarvis.assistant.routines.RoutineStore
@@ -113,6 +114,15 @@ class JarvisService : Service() {
 
     /** The user spoke to Jarvis while a task was running. The task goes on unless a new command is actually heard. */
     @Volatile private var interruptedWork = false
+
+    /** Synchronizes pausing an active PhoneAgent while the user is speaking a mid-task hint. */
+    private val pauseLock = Object()
+    @Volatile private var workPaused = false
+    @Volatile private var awaitingAsk = false
+    @Volatile private var steerableTaskId = -1
+    private val hintsLock = Object()
+    private var hintsForTaskId = -1
+    private val pendingHints = ArrayDeque<String>()
 
     /** A finished task's reply that arrived while the user was talking. Spoken afterwards, or dropped if they gave a new command. */
     private var heldDelivery: (() -> Unit)? = null
@@ -305,6 +315,10 @@ class JarvisService : Service() {
         JarvisAccessibilityService.instance?.bubble?.refresh()
         cancelled = true
         taskId++
+        clearHints()
+        setWorkPaused(false)
+        awaitingAsk = false
+        steerableTaskId = -1
         activeSession?.cancel()
         activeSession = null
         island { it.hide() }
@@ -394,7 +408,7 @@ class JarvisService : Service() {
     }
 
     private fun onWakeWord() {
-        if (destroyed) return
+        if (destroyed || awaitingAsk) return
         if (state != State.LISTENING_COMMAND) {
             trace.begin("wake")
             warmLocalModel()
@@ -402,9 +416,14 @@ class JarvisService : Service() {
         when (state) {
             State.LISTENING_COMMAND -> return
             State.WORKING -> {
-                // "Hey Jarvis" during a task: listen for the next command, but let the task go on. It is replaced only
-                // when a new command is actually heard, so a stray detection no longer kills a slow request.
+                // "Hey Jarvis" during a task: pause active phone control while listening so it doesn't tap
+                // the wrong element, but do NOT cancel the task. If the user says nothing it resumes, and if
+                // they give guidance it continues the same task from the current screen.
                 interruptedWork = board.foreground() != null
+                if (interruptedWork) {
+                    setWorkPaused(true)
+                    cancelAck()
+                }
                 interruptSpeech()
                 listen(promptIfQuiet = true)
             }
@@ -429,8 +448,12 @@ class JarvisService : Service() {
             update(said ?: "Okay")
             resumeListening()
         } else {
-            // Talking over Jarvis: stop the speech and listen. A running task is only replaced if a command follows.
+            // Talking over Jarvis: stop the speech and listen. A running task pauses while listening and continues if steered.
             interruptedWork = state == State.WORKING && board.foreground() != null
+            if (interruptedWork) {
+                setWorkPaused(true)
+                cancelAck()
+            }
             listen(promptIfQuiet = false, interrupted = true)
         }
     }
@@ -457,13 +480,16 @@ class JarvisService : Service() {
                 }
             }, 700)
         } else if (settings.aiMode == AiMode.OFFLINE || locked) {
-            state = State.IDLE
-            resumeListening()
+            if (interruptedWork) resumeWork() else {
+                state = State.IDLE
+                resumeListening()
+            }
             update(
                 if (isAr) "افتح قفل الموبايل واكتب أمرك، أو نزّل التعرّف الصوتي الإنجليزي."
                 else "Unlock Jarvis and type your command, or install offline English recognition.",
             )
         } else {
+            voice.cancelCommand()
             voice.stop() // Google's recognizer needs the microphone
             val heard: (String?) -> Unit = { text -> onHeard(text, followUp) }
             val listenOnline = {
@@ -681,6 +707,10 @@ class JarvisService : Service() {
         outcome?.let { history.finish(it.task.id, "Cancelled") }
         cancelled = true
         taskId++ // anything still working for the old foreground id is now stale
+        clearHints()
+        setWorkPaused(false)
+        awaitingAsk = false
+        steerableTaskId = -1
         activeSession?.cancel()
         activeSession = null
         cancelAck()
@@ -751,9 +781,11 @@ class JarvisService : Service() {
                     moved -> "Okay, I'll keep working on it in the background."
                     else -> "That task is using the screen, so it can't run in the background. Say cancel to stop it."
                 }
-                if (moved || fg == null) { state = State.IDLE; island { it.hide() } }
-                else { state = State.WORKING; island { it.working(fg?.text ?: "") } }
-                say(msg, interruptible = true) { if (state == State.IDLE) resumeListening() }
+                if (moved || fg == null) { state = State.IDLE; setWorkPaused(false); island { it.hide() } }
+                else { state = State.WORKING; setWorkPaused(false); island { it.working(fg?.text ?: "") } }
+                say(msg, interruptible = !running && state == State.IDLE) {
+                    if (state == State.IDLE) resumeListening() else ensureWakeWordListening()
+                }
             }
         }
     }
@@ -765,13 +797,19 @@ class JarvisService : Service() {
         heldDelivery = null
         val fg = board.foreground()
         when {
-            held != null -> held()
+            held != null -> {
+                setWorkPaused(false)
+                held()
+            }
             fg != null -> {
                 state = State.WORKING
+                setWorkPaused(false)
                 island { it.working(fg.text) }
                 update("Working on: ${fg.text}")
+                ensureWakeWordListening()
             }
             else -> {
+                setWorkPaused(false)
                 state = State.IDLE
                 island { it.hide() }
                 resumeListening()
@@ -779,8 +817,21 @@ class JarvisService : Service() {
         }
     }
 
+    private fun steerPhoneTask(fg: TrackedTask, hint: String) {
+        enqueueHint(fg.id, hint)
+        history.step(fg.id, "Received your guidance mid-task.")
+        interruptedWork = false
+        heldDelivery = null
+        state = State.WORKING
+        island { it.working(fg.text) }
+        update("Working on: ${fg.text}")
+        setWorkPaused(false)
+        ensureWakeWordListening()
+    }
+
     private fun runTask(spoken: String) {
         if (destroyed) return
+        val wasInterrupted = interruptedWork
         if (!phrasesLoaded && !locked) {
             phrasesLoaded = true
             worker.execute { if (!locked) runCatching { phraseMap = memoryStore.phraseCorrections() } }
@@ -796,10 +847,20 @@ class JarvisService : Service() {
             is TaskControl.Cancel -> { handleCancel(control.then); return }
             is TaskControl.Background -> { handleBackground(control.then); return }
             TaskControl.Status -> {
-                val running = board.foreground() != null
-                state = if (running) State.WORKING else State.IDLE
+                val fg = board.foreground()
+                val isRunning = fg != null
+                state = if (isRunning) State.WORKING else State.IDLE
                 interruptedWork = false
-                say(board.describeRunning(isAr), interruptible = true) { if (!running) { island { it.hide() }; resumeListening() } }
+                setWorkPaused(false)
+                say(board.describeRunning(isAr), interruptible = !isRunning) {
+                    if (!isRunning) {
+                        island { it.hide() }
+                        resumeListening()
+                    } else {
+                        island { it.working(board.foreground()?.text) }
+                        ensureWakeWordListening()
+                    }
+                }
                 return
             }
             null -> Unit
@@ -823,6 +884,26 @@ class JarvisService : Service() {
             }
         }
         val routineRequest = explicitRoutine || routine != null
+
+        // When the user wakes Jarvis mid-task while PhoneAgent is operating the screen, steer the active
+        // task instead of cancelling it and losing its progress/screen context. Instant utility commands
+        // (time, volume, flashlight, memory) still run alongside it.
+        val fg = board.foreground()
+        val isSideInstant = memoryIntent != null ||
+            (fast != null && !(locked && needsUnlock(fast)) && typeOf(fast) == TaskType.INSTANT && fast !is FastCommand.Media)
+        if (fg != null && Interrupt.shouldSteerPhoneTask(
+                interruptedWork = wasInterrupted,
+                foreground = fg,
+                isSteerableAgent = steerableTaskId == fg.id,
+                isExplicitRoutine = routineRequest,
+                isMemoryIntent = memoryIntent != null,
+                isSideInstant = isSideInstant,
+            )
+        ) {
+            steerPhoneTask(fg, task)
+            return
+        }
+
         // The same sentence heard twice (a double wake-up, an echo): do it once.
         board.duplicateOf(task, DUPLICATE_WINDOW_MS)?.takeUnless { resume && routine != null }?.let { dup ->
             Log.i(TAG, "ignoring a repeat of task ${dup.id}")
@@ -846,6 +927,8 @@ class JarvisService : Service() {
         decision.cancel?.let { replaced ->
             board.cancel(replaced.id)
             history.finish(replaced.id, "Cancelled")
+            clearHints()
+            if (steerableTaskId == replaced.id) steerableTaskId = -1
             activeSession?.cancel()
             activeSession = null
             cancelAck()
@@ -862,10 +945,12 @@ class JarvisService : Service() {
         }
         interruptedWork = false
         heldDelivery = null
+        setWorkPaused(false)
         state = State.WORKING
         voice.cancelCommand()
-        // Do not restart wake-word detection during model processing.
-        // This prevents accidental wake-word detections from cancelling a slow Qwen request.
+        // Keep wake-word detection active while working so the user can say "Hey Jarvis" at any time
+        // to pause and give mid-task guidance or stop (stray silence resumes without cancelling).
+        ensureWakeWordListening()
         lastTask = task
         island { it.working(board.foreground()?.text ?: task) }
         update("Working on: ${board.foreground()?.text ?: task}")
@@ -977,17 +1062,22 @@ class JarvisService : Service() {
         scheduleAck(id)
         val earlier = if (settings.aiMode == AiMode.OFFLINE || locked) emptyList() else recentConversation()
         val phoneAction = type == TaskType.PHONE
+        if (phoneAction) steerableTaskId = id
 
         worker.execute {
             val result = try {
                 if (phoneAction) {
                     val busyMsg = if (isAr) "لسه بخلّص المهمة اللي فاتت. جرّب تاني بعد لحظة."
                     else "I'm still finishing the previous task. Please try again in a moment."
-                    withUi(true, AgentResult(false, busyMsg)) {
-                        if (!waitForUnlock(id)) return@withUi AgentResult(false, unlockPrompt())
-                        // Tapping through apps doesn't count as using the phone, so without this the screen timed out
-                        // and locked part way through a longer task, which stopped it after the first steps.
-                        keepScreenOn { PhoneAgent(settings, hostFor(id), aiRouter).run(task, earlier) }
+                    try {
+                        withUi(true, AgentResult(false, busyMsg)) {
+                            if (!waitForUnlock(id)) return@withUi AgentResult(false, unlockPrompt())
+                            // Tapping through apps doesn't count as using the phone, so without this the screen timed out
+                            // and locked part way through a longer task, which stopped it after the first steps.
+                            keepScreenOn { PhoneAgent(settings, hostFor(id), aiRouter).run(task, earlier) }
+                        }
+                    } finally {
+                        if (steerableTaskId == id) steerableTaskId = -1
                     }
                 } else {
                     if (waitForUnlock(id)) runChatTask(task, earlier, id) else AgentResult(false, unlockPrompt())
@@ -1032,7 +1122,10 @@ class JarvisService : Service() {
             // Finished while the user moved on: say so when Jarvis is free, without taking over the conversation.
             tracked?.background == true -> { announceBackground(tracked.text, result0); return }
             // An instant command that ran next to a longer task: answer it briefly; the longer task is still in front.
-            tracked?.type == TaskType.INSTANT && board.foreground() != null -> { say(result0.summary, interruptible = true, public = via == "instant"); return }
+            tracked?.type == TaskType.INSTANT && board.foreground() != null -> {
+                say(result0.summary, interruptible = false, public = via == "instant") { ensureWakeWordListening() }
+                return
+            }
             // The user is talking to Jarvis right now: do not talk over them. Spoken afterwards, or dropped if they say something new.
             state == State.LISTENING_COMMAND -> { heldDelivery = { deliverNow(task, id, result0, keepInHistory, via) }; return }
         }
@@ -1119,6 +1212,58 @@ class JarvisService : Service() {
         }
     }
 
+    /** Keeps wake-word detection running while a task is in progress so the user can say "Hey Jarvis" to pause and steer it. */
+    private fun ensureWakeWordListening() {
+        if (destroyed || !settings.switchedOn || !settings.wakeWordEnabled) return
+        if (state != State.WORKING) return
+        voice.echoCancellation = settings.interruptByTalking
+        if (voice.hasWakeWord) {
+            voice.wakeEnabled = true
+            voice.start()
+        } else {
+            voice.load { error ->
+                if (!destroyed && state == State.WORKING && error == null && settings.wakeWordEnabled && voice.hasWakeWord) {
+                    voice.wakeEnabled = true
+                    voice.start()
+                }
+            }
+        }
+    }
+
+    private fun setWorkPaused(paused: Boolean) {
+        synchronized(pauseLock) {
+            if (workPaused == paused) return
+            workPaused = paused
+            pauseLock.notifyAll()
+        }
+    }
+
+    private fun enqueueHint(id: Int, hint: String) {
+        synchronized(hintsLock) {
+            if (hintsForTaskId != id) {
+                hintsForTaskId = id
+                pendingHints.clear()
+            }
+            pendingHints.addLast(hint)
+        }
+    }
+
+    private fun drainHintsFor(id: Int): List<String> = synchronized(hintsLock) {
+        if (hintsForTaskId != id || pendingHints.isEmpty()) emptyList()
+        else pendingHints.toList().also { pendingHints.clear() }
+    }
+
+    private fun hasHintFor(id: Int): Boolean = synchronized(hintsLock) {
+        hintsForTaskId == id && pendingHints.isNotEmpty()
+    }
+
+    private fun clearHints() {
+        synchronized(hintsLock) {
+            hintsForTaskId = -1
+            pendingHints.clear()
+        }
+    }
+
     /** Runs [block] with the screen kept on (at most [PHONE_TASK_SCREEN_MS]). */
     @Suppress("DEPRECATION")
     private fun <T> keepScreenOn(block: () -> T): T {
@@ -1185,34 +1330,86 @@ class JarvisService : Service() {
                 if (!destroyed && !isStale(id)) update(text)
             }
         }
-        override fun ask(question: String): String? {
+        override fun speak(text: String) {
+            val clean = text.trim()
+            if (clean.isEmpty() || isCancelled) return
             val latch = CountDownLatch(1)
-            var answer: String? = null
             main.post {
                 if (isCancelled) {
                     latch.countDown()
                     return@post
                 }
-                update("Asking: $question")
-                say(question) {
-                    island { it.listening(if (useOfflineAsr) ({ voice.partialText }) else null, { voice.level }) }
-                    val got: (String?) -> Unit = { text ->
-                        if (!isCancelled) {
-                            answer = text
-                            island { it.working() }
-                        }
-                        latch.countDown()
+                cancelAck()
+                update(clean)
+                say(clean, interruptible = false) {
+                    if (!isCancelled) {
+                        island { it.working(board.foreground()?.text) }
+                        ensureWakeWordListening()
                     }
-                    if (isCancelled) got(null)
-                    else if (useOfflineAsr) voice.listenForCommand(10_000) { got(it) }
-                    else if (settings.aiMode == AiMode.OFFLINE) got(null)
-                    else { voice.stop(); google.listen(googleLanguage(), googleFallbackLanguage()) { got(it); if (voice.hasWakeWord) voice.start() } }
+                    latch.countDown()
                 }
             }
-            // Give up after a minute, or straight away if the task is stopped.
-            val deadline = System.currentTimeMillis() + 60_000
-            while (!latch.await(200, TimeUnit.MILLISECONDS)) {
-                if (destroyed || isStale(id) || System.currentTimeMillis() > deadline) break
+            val deadline = System.currentTimeMillis() + 20_000
+            while (!latch.await(150, TimeUnit.MILLISECONDS)) {
+                if (isCancelled || workPaused || System.currentTimeMillis() > deadline) break
+            }
+        }
+        override fun waitIfPaused() {
+            synchronized(pauseLock) {
+                while (workPaused && !isCancelled) {
+                    try {
+                        pauseLock.wait(250)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return
+                    }
+                }
+            }
+        }
+        override fun drainHints(): List<String> = drainHintsFor(id)
+        override fun hasPendingHint(): Boolean = hasHintFor(id)
+        override fun ask(question: String): String? {
+            val latch = CountDownLatch(1)
+            var answer: String? = null
+            awaitingAsk = true
+            try {
+                main.post {
+                    if (isCancelled) {
+                        awaitingAsk = false
+                        latch.countDown()
+                        return@post
+                    }
+                    update("Asking: $question")
+                    say(question) {
+                        island { it.listening(if (useOfflineAsr) ({ voice.partialText }) else null, { voice.level }) }
+                        val got: (String?) -> Unit = { text ->
+                            awaitingAsk = false
+                            if (!isCancelled) {
+                                answer = text
+                                island { it.working(board.foreground()?.text) }
+                            }
+                            latch.countDown()
+                        }
+                        if (isCancelled) got(null)
+                        else if (useOfflineAsr) voice.listenForCommand(10_000) { got(it) }
+                        else if (settings.aiMode == AiMode.OFFLINE) got(null)
+                        else {
+                            voice.cancelCommand()
+                            voice.stop()
+                            google.listen(googleLanguage(), googleFallbackLanguage()) {
+                                got(it)
+                                ensureWakeWordListening()
+                            }
+                        }
+                    }
+                }
+                // Give up after a minute, or straight away if the task is stopped.
+                val deadline = System.currentTimeMillis() + 60_000
+                while (!latch.await(200, TimeUnit.MILLISECONDS)) {
+                    if (destroyed || isStale(id) || System.currentTimeMillis() > deadline) break
+                }
+            } finally {
+                awaitingAsk = false
             }
             return answer.takeUnless { isCancelled }
         }

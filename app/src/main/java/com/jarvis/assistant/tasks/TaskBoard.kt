@@ -140,6 +140,26 @@ object Interrupt {
         )
         else -> Decision(foreground, null)
     }
+
+    /**
+     * Whether a spoken utterance heard after waking Jarvis mid-task (`interruptedWork == true`)
+     * should be injected as guidance into the active [PhoneAgent] task instead of replacing it.
+     */
+    fun shouldSteerPhoneTask(
+        interruptedWork: Boolean,
+        foreground: TrackedTask?,
+        isSteerableAgent: Boolean,
+        isExplicitRoutine: Boolean,
+        isMemoryIntent: Boolean,
+        isSideInstant: Boolean,
+    ): Boolean = interruptedWork &&
+        foreground != null &&
+        foreground.running &&
+        foreground.type == TaskType.PHONE &&
+        isSteerableAgent &&
+        !isExplicitRoutine &&
+        !isMemoryIntent &&
+        !isSideInstant
 }
 
 /** Spoken commands about the tasks themselves. [then] is a new command that came in the same sentence. */
