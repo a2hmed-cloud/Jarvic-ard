@@ -7,9 +7,12 @@ from zipfile import ZipFile
 ARCH = {"armeabi-v7a": (1, 40), "arm64-v8a": (2, 183), "x86_64": (2, 62)}
 variant = sys.argv[1]
 directory = Path("app/build/outputs/apk") / variant
-for name in [*ARCH, "universal"]:
-    apk = directory / f"app-{name}-{variant}.apk"
-    expected = set(ARCH) if name == "universal" else {name}
+single = directory / f"app-{variant}.apk"
+targets = [(single, set(ARCH))] if single.is_file() else [
+    (directory / f"app-{name}-{variant}.apk", set(ARCH) if name == "universal" else {name})
+    for name in [*ARCH, "universal"]
+]
+for apk, expected in targets:
     with ZipFile(apk) as package:
         libraries = [p for p in package.namelist() if p.startswith("lib/") and p.endswith(".so")]
         packaged = {p.split("/")[1] for p in libraries}
